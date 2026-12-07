@@ -221,6 +221,77 @@ function(rust_linker_config target result)
   set(${result} ${config} PARENT_SCOPE)
 endfunction()
 
+# The C target and sysroot, which tools that parse C headers for the target,
+# such as bindgen, need to see them as the C compiler does.
+function(rust_clang_args result)
+  set(args "")
+
+  if(CMAKE_C_COMPILER_TARGET)
+    list(APPEND args "--target=${CMAKE_C_COMPILER_TARGET}")
+  endif()
+
+  if(APPLE)
+    set(sysroot "${CMAKE_OSX_SYSROOT}")
+
+    # The SDK may be given by name rather than by path.
+    if(sysroot AND NOT IS_ABSOLUTE "${sysroot}")
+      execute_process(
+        COMMAND xcrun --sdk "${sysroot}" --show-sdk-path
+        OUTPUT_VARIABLE sysroot
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        COMMAND_ERROR_IS_FATAL ANY
+      )
+    endif()
+
+    if(sysroot)
+      list(APPEND args -isysroot "${sysroot}")
+    endif()
+  elseif(CMAKE_SYSROOT)
+    list(APPEND args "--sysroot=${CMAKE_SYSROOT}")
+  endif()
+
+  set(${result} ${args} PARENT_SCOPE)
+endfunction()
+
+# The include directories and definitions that the targets pass on to their
+# consumers, as quoted words. They are generator expressions, so the quotes are
+# placed inside them to leave nothing behind when a target has none.
+function(rust_header_words targets result)
+  set(words "")
+
+  set(properties INCLUDE_DIRECTORIES COMPILE_DEFINITIONS)
+  set(flags -I -D)
+
+  foreach(target IN LISTS targets)
+    foreach(property flag IN ZIP_LISTS properties flags)
+      # Entries such as `$<INSTALL_INTERFACE:...>` evaluate to empty strings.
+      set(values "$<LIST:FILTER,$<TARGET_PROPERTY:${target},INTERFACE_${property}>,EXCLUDE,^$>")
+
+      list(APPEND words "$<$<BOOL:${values}>:\"${flag}$<JOIN:${values},\" \"${flag}>\">")
+    endforeach()
+  endforeach()
+
+  list(JOIN words " " words)
+
+  set(${result} "${words}" PARENT_SCOPE)
+endfunction()
+
+# Quotes the arguments so that they can be split again as a shell would.
+function(shell_words args result)
+  set(words "")
+
+  foreach(arg IN LISTS args)
+    string(REPLACE "\\" "\\\\" arg "${arg}")
+    string(REPLACE "\"" "\\\"" arg "${arg}")
+
+    list(APPEND words "\"${arg}\"")
+  endforeach()
+
+  list(JOIN words " " words)
+
+  set(${result} "${words}" PARENT_SCOPE)
+endfunction()
+
 function(toml_string value result)
   string(REPLACE "\\" "\\\\" value "${value}")
   string(REPLACE "\"" "\\\"" value "${value}")
@@ -233,11 +304,37 @@ function(add_crate)
     MANIFEST
   )
 
+  set(multi_value_keywords
+    ENVIRONMENT
+    HEADERS
+  )
+
   cmake_parse_arguments(
-    PARSE_ARGV 0 ARGV "" "${one_value_keywords}" ""
+    PARSE_ARGV 0 ARGV "" "${one_value_keywords}" "${multi_value_keywords}"
   )
 
   find_cargo(cargo)
+
+  set(environment "")
+
+  foreach(variable IN LISTS ARGV_ENVIRONMENT)
+    if(NOT variable MATCHES "^([^=]+)=(.*)$")
+      message(FATAL_ERROR "Invalid environment variable '${variable}', expected NAME=VALUE")
+    endif()
+
+    toml_string("${CMAKE_MATCH_2}" value)
+
+    list(APPEND environment --config "env.${CMAKE_MATCH_1}=${value}")
+  endforeach()
+
+  rust_target(target)
+  rust_clang_args(clang_args)
+  shell_words("${clang_args}" clang_args)
+  rust_header_words("${ARGV_HEADERS}" header_words)
+
+  toml_string("${clang_args} ${header_words}" clang_args)
+
+  list(APPEND environment --config "env.BINDGEN_EXTRA_CLANG_ARGS_${target}=${clang_args}")
 
   if(ARGV_MANIFEST)
     cmake_path(ABSOLUTE_PATH ARGV_MANIFEST BASE_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}" NORMALIZE)
@@ -288,7 +385,7 @@ function(add_crate)
 
       # Cargo lists every member of the workspace, not just the given package.
       if(manifest_path STREQUAL manifest)
-        add_crate_package("${package}" "${target_directory}" "${manifest_path}")
+        add_crate_package("${package}" "${target_directory}" "${manifest_path}" ${environment})
 
         set(found ON)
       endif()
@@ -307,7 +404,7 @@ function(add_crate_package package target_directory manifest_path)
     if(NOT i EQUAL len)
       string(JSON target GET "${package}" "targets" ${i})
 
-      add_crate_target("${target}" "${target_directory}" "${manifest_path}")
+      add_crate_target("${target}" "${target_directory}" "${manifest_path}" ${ARGN})
     endif()
   endforeach()
 endfunction()
@@ -358,7 +455,7 @@ function(add_crate_target target target_directory manifest_path)
 
   add_custom_target(
     ${name}_build
-    COMMAND ${cargo} build --target ${target} ${config} $<$<NOT:$<CONFIG:Debug>>:--release>
+    COMMAND ${cargo} build --target ${target} ${config} ${ARGN} $<$<NOT:$<CONFIG:Debug>>:--release>
     WORKING_DIRECTORY ${working_directory}
     BYPRODUCTS "$<IF:$<CONFIG:Debug>,${debug_output},${release_output}>"
     VERBATIM
