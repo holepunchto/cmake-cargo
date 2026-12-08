@@ -385,7 +385,7 @@ function(add_crate)
 
       # Cargo lists every member of the workspace, not just the given package.
       if(manifest_path STREQUAL manifest)
-        add_crate_package("${package}" "${target_directory}" "${manifest_path}" ${environment})
+        add_crate_package("${package}" "${target_directory}" "${manifest_path}" "${ARGV_HEADERS}" ${environment})
 
         set(found ON)
       endif()
@@ -397,19 +397,19 @@ function(add_crate)
   endif()
 endfunction()
 
-function(add_crate_package package target_directory manifest_path)
+function(add_crate_package package target_directory manifest_path headers)
   string(JSON len LENGTH "${package}" "targets")
 
   foreach(i RANGE ${len})
     if(NOT i EQUAL len)
       string(JSON target GET "${package}" "targets" ${i})
 
-      add_crate_target("${target}" "${target_directory}" "${manifest_path}" ${ARGN})
+      add_crate_target("${target}" "${target_directory}" "${manifest_path}" "${headers}" ${ARGN})
     endif()
   endforeach()
 endfunction()
 
-function(add_crate_target target target_directory manifest_path)
+function(add_crate_target target target_directory manifest_path headers)
   string(JSON name GET "${target}" "name")
   string(JSON kind GET "${target}" "kind" "0")
 
@@ -463,4 +463,9 @@ function(add_crate_target target target_directory manifest_path)
   )
 
   add_dependencies(${name} ${name}_build)
+
+  # The headers may be generated, such as when installed by a port.
+  if(headers)
+    add_dependencies(${name}_build ${headers})
+  endif()
 endfunction()
